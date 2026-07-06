@@ -13,6 +13,7 @@ namespace ShadowPlayAudioBridge
 	{
 		std::size_t consumedInputBytes = 0;
 		std::vector<std::uint8_t> payload;
+		bool endOfStream = false;
 	};
 
 	class FdkAacEncoder final
@@ -31,10 +32,13 @@ namespace ShadowPlayAudioBridge
 		void Reset() noexcept;
 
 		/** Encodes buffered PCM and returns consumed input plus AAC payload. */
-		HRESULT Encode(
-			const std::uint8_t* input,
-			std::size_t inputBytes,
-			FdkEncodeResult& result);
+		HRESULT Encode(const std::uint8_t* input, std::size_t inputBytes, FdkEncodeResult& result);
+
+		/**
+		 * Signals end-of-input to FDK and retrieves one remaining AAC packet, if any.
+		 * Call repeatedly until FdkEncodeResult::endOfStream is true.
+		 */
+		HRESULT Drain(FdkEncodeResult& result);
 
 	private:
 		bool LoadRuntime();

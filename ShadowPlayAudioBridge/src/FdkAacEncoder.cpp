@@ -23,7 +23,7 @@ namespace ShadowPlayAudioBridge
 
 			BOOL foundModule = GetModuleHandleExW(
 				GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-				GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+					GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 				reinterpret_cast<LPCWSTR>(&ModuleAnchor),
 				&module);
 
@@ -37,8 +37,7 @@ namespace ShadowPlayAudioBridge
 			DWORD length = GetModuleFileNameW(
 				module,
 				modulePath.data(),
-				static_cast<DWORD>(modulePath.size())
-			);
+				static_cast<DWORD>(modulePath.size()));
 
 			if (length == 0 || length >= modulePath.size())
 			{
@@ -140,10 +139,8 @@ namespace ShadowPlayAudioBridge
 		encoder_ = nullptr;
 	}
 
-	HRESULT FdkAacEncoder::Encode(
-		const std::uint8_t* input,
-		std::size_t inputBytes,
-		FdkEncodeResult& result)
+	HRESULT FdkAacEncoder::Encode(const std::uint8_t* input,
+		std::size_t inputBytes, FdkEncodeResult& result)
 	{
 		result = {};
 
@@ -215,10 +212,7 @@ namespace ShadowPlayAudioBridge
 			return E_FAIL;
 		}
 
-		result.consumedInputBytes =
-			static_cast<std::size_t>(
-				outputArguments.numInSamples) *
-			sizeof(INT_PCM);
+		result.consumedInputBytes = static_cast<std::size_t>(outputArguments.numInSamples) * sizeof(INT_PCM);
 
 		if (result.consumedInputBytes > inputBytes)
 		{
@@ -231,10 +225,89 @@ namespace ShadowPlayAudioBridge
 			return E_FAIL;
 		}
 
+		result.payload.assign(outputBytes.begin(),
+			outputBytes.begin() + outputArguments.numOutBytes);
+
+		return S_OK;
+	}
+
+	HRESULT FdkAacEncoder::Drain(FdkEncodeResult& result)
+	{
+		result = {};
+
+		if (!encoder_)
+		{
+			return E_UNEXPECTED;
+		}
+
+		// FDK's own reference encoder keeps a valid input buffer descriptor while
+		// setting numInSamples to -1 to signal end-of-input.
+		INT_PCM placeholderSample = 0;
+		void* inputBuffer = &placeholderSample;
+
+		INT inputIdentifier = IN_AUDIO_DATA;
+		INT inputSize = 0;
+		INT inputElementSize = sizeof(INT_PCM);
+
+		AACENC_BufDesc inputDescription = {};
+		inputDescription.numBufs = 1;
+		inputDescription.bufs = &inputBuffer;
+		inputDescription.bufferIdentifiers = &inputIdentifier;
+		inputDescription.bufSizes = &inputSize;
+		inputDescription.bufElSizes = &inputElementSize;
+
+		std::array<UCHAR, Settings::kEncodedPacketBufferBytes> outputBytes = {};
+
+		void* outputBuffer = outputBytes.data();
+
+		INT outputIdentifier = OUT_BITSTREAM_DATA;
+		INT outputSize = static_cast<INT>(outputBytes.size());
+		INT outputElementSize = sizeof(UCHAR);
+
+		AACENC_BufDesc outputDescription = {};
+		outputDescription.numBufs = 1;
+		outputDescription.bufs = &outputBuffer;
+		outputDescription.bufferIdentifiers = &outputIdentifier;
+		outputDescription.bufSizes = &outputSize;
+		outputDescription.bufElSizes = &outputElementSize;
+
+		AACENC_InArgs inputArguments = {};
+		inputArguments.numInSamples = -1;
+
+		AACENC_OutArgs outputArguments = {};
+
+		AACENC_ERROR error = encode_(
+			encoder_,
+			&inputDescription,
+			&outputDescription,
+			&inputArguments,
+			&outputArguments);
+
+		if (error == AACENC_ENCODE_EOF)
+		{
+			result.endOfStream = true;
+			return S_OK;
+		}
+
+		if (error != AACENC_OK)
+		{
+			return E_FAIL;
+		}
+
+		if (outputArguments.numOutBytes < 0)
+		{
+			return E_FAIL;
+		}
+
+		if (static_cast<std::size_t>(
+			outputArguments.numOutBytes) > outputBytes.size())
+		{
+			return E_FAIL;
+		}
+
 		result.payload.assign(
 			outputBytes.begin(),
-			outputBytes.begin() +
-			outputArguments.numOutBytes);
+			outputBytes.begin() + outputArguments.numOutBytes);
 
 		return S_OK;
 	}

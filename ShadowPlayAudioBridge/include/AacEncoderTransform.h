@@ -134,10 +134,43 @@ namespace ShadowPlayAudioBridge
 			bool hasTimestamp = false;
 		};
 
+		/**
+		 * Describes one contiguous PCM range received from NVIDIA.
+		 *
+		 * The timestamp belongs to frame zero of this range. The transform advances
+		 * consumedFrames only when FDK confirms that it accepted the corresponding
+		 * PCM frames.
+		 */
+		struct PcmTimingSegment
+		{
+			LONGLONG timestamp = 0;
+			std::uint32_t frameCount = 0;
+			std::uint32_t consumedFrames = 0;
+			bool hasTimestamp = false;
+		};
+
+		/**
+		 * Holds the source timestamp for one AAC access unit that has started being
+		 * consumed by FDK but has not yet been returned as an AAC packet.
+		 */
+		struct PendingAacPacketTiming
+		{
+			LONGLONG timestamp = 0;
+			bool hasTimestamp = false;
+		};
+
 		AacEncoderTransform() = default;
 		~AacEncoderTransform();
 
 		HRESULT EncodeBufferedPcm();
+		HRESULT PumpAvailableOutput();
+		HRESULT DrainEncoder();
+		HRESULT ResetEncoderForNewStream();
+		HRESULT ConsumePcmTiming(std::size_t consumedInputBytes);
+		HRESULT QueueEncodedPacket(std::vector<std::uint8_t>&& payload);
+
+		static LONGLONG FramesToDuration100ns(std::uint32_t frameCount);
+
 		void ResetStreamState();
 
 		LONG referenceCount_ = 1;
@@ -148,9 +181,17 @@ namespace ShadowPlayAudioBridge
 		FdkAacEncoder encoder_;
 
 		std::vector<std::uint8_t> pcmBuffer_;
+
+		std::deque<PcmTimingSegment> pcmTimingSegments_;
+		std::deque<PendingAacPacketTiming> pendingPacketTimings_;
 		std::deque<EncodedAudioPacket> outputPackets_;
 
-		LONGLONG nextTimestamp_ = 0;
-		bool hasTimestamp_ = false;
+		std::uint32_t framesInCurrentAccessUnit_ = 0;
+
+		LONGLONG nextDerivedInputTimestamp_ = 0;
+		bool hasDerivedInputTimestamp_ = false;
+
+		bool isDraining_ = false;
+		bool encoderDrainComplete_ = false;
 	};
 }
