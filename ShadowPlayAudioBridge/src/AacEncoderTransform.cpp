@@ -287,6 +287,13 @@ namespace ShadowPlayAudioBridge
 			return S_OK;
 		}
 
+		// Clearing the input type closes FDK even if the output type remains set.
+		if (!inputType_ && outputType_)
+		{
+			hr = ResetEncoderForNewStream();
+			if (FAILED(hr)) return hr;
+		}
+
 		mediaType->AddRef();
 
 		if (inputType_)
@@ -424,7 +431,7 @@ namespace ShadowPlayAudioBridge
 			return E_POINTER;
 		}
 
-		bool canAcceptInput = outputPackets_.empty() &&
+		bool canAcceptInput = !outputPacket_ &&
 			(!isDraining_ || encoderDrainComplete_);
 
 		*flags = canAcceptInput
@@ -441,7 +448,7 @@ namespace ShadowPlayAudioBridge
 			return E_POINTER;
 		}
 
-		bool canProduceOutput = !outputPackets_.empty() ||
+		bool canProduceOutput = outputPacket_.has_value() ||
 			(isDraining_ && !encoderDrainComplete_);
 
 		*flags = canProduceOutput
@@ -516,7 +523,7 @@ namespace ShadowPlayAudioBridge
 			}
 		}
 
-		if (!outputPackets_.empty())
+		if (outputPacket_.has_value())
 		{
 			return MF_E_NOTACCEPTING;
 		}
@@ -550,35 +557,42 @@ namespace ShadowPlayAudioBridge
 
 		const std::uint32_t frameCount = currentLength / Settings::kBlockAlignment;
 
-		LONGLONG inputTimestamp = 0;
-
-		bool hasInputTimestamp = SUCCEEDED(sample->GetSampleTime(&inputTimestamp));
-
-		if (!hasInputTimestamp && hasDerivedInputTimestamp_)
+		if (currentLength != 0)
 		{
-			inputTimestamp = nextDerivedInputTimestamp_;
-			hasInputTimestamp = true;
+			pcmBuffer_.insert(pcmBuffer_.end(), data, data + currentLength);
 		}
-
-		if (hasInputTimestamp)
-		{
-			nextDerivedInputTimestamp_ = inputTimestamp + FramesToDuration100ns(frameCount);
-			hasDerivedInputTimestamp_ = true;
-		}
-
-		pcmBuffer_.insert(pcmBuffer_.end(), data, data + currentLength);
 		mediaBuffer->Unlock();
 		mediaBuffer->Release();
 
-		if (frameCount > 0)
-		{
-			PcmTimingSegment timingSegment = {};
-			timingSegment.timestamp = inputTimestamp;
-			timingSegment.frameCount = frameCount;
-			timingSegment.hasTimestamp = hasInputTimestamp;
+		LONGLONG inputTimestamp = 0;
+		const bool timed = SUCCEEDED(sample->GetSampleTime(&inputTimestamp));
+		trace_.Input(frameCount, timed, inputTimestamp);
 
-			pcmTimingSegments_.push_back(std::move(timingSegment));
+		// Timestamp each AAC unit once, at its first PCM frame. FDK can return
+		// that unit several callbacks later, including during drain.
+		if (timed && frameCount)
+		{
+			const auto gap = clock_.Observe(inputTimestamp, nextPacketOffset_);
+			if (gap)
+			{
+				// The first affected block can still be in FDK's lookahead.
+				// Keep the gap on that block, not one AAC unit later.
+				const auto count = (std::min)(packetsSinceObservation_, pendingPacketTimings_.size());
+				for (std::size_t i = 0; i < count; ++i)
+				{
+					auto& time = pendingPacketTimings_[pendingPacketTimings_.size() - 1 - i].timestamp;
+					if (time) *time += gap;
+				}
+			}
+			packetsSinceObservation_ = 0;
 		}
+		while (nextPacketOffset_ < frameCount)
+		{
+			pendingPacketTimings_.push_back(clock_.Next());
+			++packetsSinceObservation_;
+			nextPacketOffset_ += Settings::kAacSamplesPerAccessUnit;
+		}
+		nextPacketOffset_ -= frameCount;
 
 		return EncodeBufferedPcm();
 	}
@@ -608,7 +622,7 @@ namespace ShadowPlayAudioBridge
 			return hr;
 		}
 
-		if (outputPackets_.empty())
+		if (!outputPacket_)
 		{
 			return MF_E_TRANSFORM_NEED_MORE_INPUT;
 		}
@@ -620,8 +634,7 @@ namespace ShadowPlayAudioBridge
 			return E_INVALIDARG;
 		}
 
-		const EncodedAudioPacket& packet =
-			outputPackets_.front();
+		const EncodedAudioPacket& packet = *outputPacket_;
 
 		IMFMediaBuffer* mediaBuffer = nullptr;
 
@@ -661,13 +674,16 @@ namespace ShadowPlayAudioBridge
 			return hr;
 		}
 
-		if (packet.hasTimestamp)
+		if (packet.timing.timestamp)
 		{
-			sample->SetSampleTime(packet.timestamp);
+			hr = sample->SetSampleTime(*packet.timing.timestamp);
+			if (FAILED(hr)) return hr;
 		}
+		hr = sample->SetSampleDuration(packet.timing.duration);
+		if (FAILED(hr)) return hr;
 
-		sample->SetSampleDuration(packet.duration);
-		outputPackets_.pop_front();
+		trace_.Output(packet.timing);
+		outputPacket_.reset();
 
 		// Try to expose another already-available AAC frame immediately.
 		hr = PumpAvailableOutput();
@@ -677,7 +693,7 @@ namespace ShadowPlayAudioBridge
 			return hr;
 		}
 
-		outputBuffers[0].dwStatus = outputPackets_.empty()
+		outputBuffers[0].dwStatus = !outputPacket_
 			? 0
 			: MFT_OUTPUT_DATA_BUFFER_INCOMPLETE;
 
@@ -686,120 +702,46 @@ namespace ShadowPlayAudioBridge
 
 	HRESULT AacEncoderTransform::EncodeBufferedPcm()
 	{
-		while (!pcmBuffer_.empty())
+		constexpr std::size_t unitBytes = Settings::kAacSamplesPerAccessUnit * Settings::kBlockAlignment;
+		while (pcmOffset_ < pcmBuffer_.size() && !outputPacket_)
 		{
-			FdkEncodeResult encoded = {};
-			HRESULT hr = encoder_.Encode(
-				pcmBuffer_.data(), pcmBuffer_.size(), encoded);
+			const auto available = pcmBuffer_.size() - pcmOffset_;
+			// Batch small capture callbacks. Only drain needs to submit a
+			// partial final frame. Compact the unconsumed tail at most once.
+			if (available < unitBytes && !isDraining_) break;
 
-			if (FAILED(hr))
-			{
-				return hr;
-			}
+			FdkEncodeResult encoded{};
+			const auto bytes = (std::min)(available, unitBytes);
+			const auto start = trace_.StartEncode();
+			HRESULT hr = encoder_.Encode(pcmBuffer_.data() + pcmOffset_, bytes, encoded);
+			trace_.EndEncode(start, hr);
+			if (FAILED(hr)) return hr;
 
-			if (encoded.consumedInputBytes >
-				pcmBuffer_.size())
+			if (encoded.consumedInputBytes > bytes ||
+				encoded.consumedInputBytes % Settings::kBlockAlignment != 0 ||
+				(!encoded.consumedInputBytes && encoded.payload.empty()))
 			{
 				return E_FAIL;
 			}
-
-			if (encoded.consumedInputBytes > 0)
-			{
-				hr = ConsumePcmTiming(encoded.consumedInputBytes);
-
-				if (FAILED(hr))
-				{
-					return hr;
-				}
-
-				pcmBuffer_.erase(
-					pcmBuffer_.begin(),
-					pcmBuffer_.begin() +
-					encoded.consumedInputBytes);
-			}
-
+			pcmOffset_ += encoded.consumedInputBytes;
 			if (!encoded.payload.empty())
 			{
-				return QueueEncodedPacket(std::move(encoded.payload));
-			}
-
-			if (encoded.consumedInputBytes == 0)
-			{
-				return S_OK;
+				hr = QueueEncodedPacket(std::move(encoded.payload));
+				if (FAILED(hr)) return hr;
 			}
 		}
 
-		return S_OK;
-	}
-
-	LONGLONG AacEncoderTransform::FramesToDuration100ns(std::uint32_t frameCount)
-	{
-		return (static_cast<LONGLONG>(frameCount) * 10000000LL) / Settings::kSampleRate;
-	}
-
-	HRESULT AacEncoderTransform::ConsumePcmTiming(std::size_t consumedInputBytes)
-	{
-		if ((consumedInputBytes % Settings::kBlockAlignment) != 0)
+		if (pcmOffset_ && pcmBuffer_.size() - pcmOffset_ < unitBytes)
 		{
-			return E_FAIL;
+			pcmBuffer_.erase(pcmBuffer_.begin(), pcmBuffer_.begin() + pcmOffset_);
+			pcmOffset_ = 0;
 		}
-
-		std::size_t remainingFrames = consumedInputBytes / Settings::kBlockAlignment;
-
-		while (remainingFrames > 0)
-		{
-			if (pcmTimingSegments_.empty())
-			{
-				return E_FAIL;
-			}
-
-			PcmTimingSegment& segment = pcmTimingSegments_.front();
-
-			if (segment.consumedFrames >= segment.frameCount)
-			{
-				return E_FAIL;
-			}
-
-			if (framesInCurrentAccessUnit_ == 0)
-			{
-				PendingAacPacketTiming packetTiming = {};
-
-				packetTiming.hasTimestamp = segment.hasTimestamp;
-
-				if (segment.hasTimestamp)
-				{
-					packetTiming.timestamp = segment.timestamp + FramesToDuration100ns(segment.consumedFrames);
-				}
-
-				pendingPacketTimings_.push_back(packetTiming);
-			}
-
-			const std::uint32_t segmentFramesRemaining = segment.frameCount - segment.consumedFrames;
-			const std::uint32_t accessUnitFramesRemaining = Settings::kAacSamplesPerAccessUnit - framesInCurrentAccessUnit_;
-			const std::size_t framesToConsume = (std::min)(remainingFrames,
-				(std::min)(static_cast<std::size_t>(segmentFramesRemaining),
-					static_cast<std::size_t>(accessUnitFramesRemaining)));
-
-			segment.consumedFrames += static_cast<std::uint32_t>(framesToConsume);
-			framesInCurrentAccessUnit_ += static_cast<std::uint32_t>(framesToConsume);
-			remainingFrames -= framesToConsume;
-
-			if (framesInCurrentAccessUnit_ == Settings::kAacSamplesPerAccessUnit)
-			{
-				framesInCurrentAccessUnit_ = 0;
-			}
-			if (segment.consumedFrames == segment.frameCount)
-			{
-				pcmTimingSegments_.pop_front();
-			}
-		}
-
 		return S_OK;
 	}
 
 	HRESULT AacEncoderTransform::PumpAvailableOutput()
 	{
-		if (!outputPackets_.empty())
+		if (outputPacket_.has_value())
 		{
 			return S_OK;
 		}
@@ -811,7 +753,7 @@ namespace ShadowPlayAudioBridge
 			return hr;
 		}
 
-		if (!outputPackets_.empty() || !isDraining_)
+		if (outputPacket_.has_value() || !isDraining_)
 		{
 			return S_OK;
 		}
@@ -826,7 +768,7 @@ namespace ShadowPlayAudioBridge
 
 	HRESULT AacEncoderTransform::DrainEncoder()
 	{
-		while (!encoderDrainComplete_ && outputPackets_.empty())
+		while (!encoderDrainComplete_ && !outputPacket_)
 		{
 			FdkEncodeResult drained = {};
 			HRESULT hr = encoder_.Drain(drained);
@@ -838,7 +780,8 @@ namespace ShadowPlayAudioBridge
 
 			if (!drained.payload.empty())
 			{
-				return QueueEncodedPacket(std::move(drained.payload));
+				hr = QueueEncodedPacket(std::move(drained.payload));
+				if (FAILED(hr)) return hr;
 			}
 
 			if (drained.endOfStream)
@@ -853,42 +796,38 @@ namespace ShadowPlayAudioBridge
 
 	HRESULT AacEncoderTransform::QueueEncodedPacket(std::vector<std::uint8_t>&& payload)
 	{
-		if (pendingPacketTimings_.empty())
+		if (primingPackets_ != 0)
 		{
-			return E_FAIL;
+			--primingPackets_;
+			return S_OK;
 		}
 
-		PendingAacPacketTiming timing = pendingPacketTimings_.front();
+		if (pendingPacketTimings_.empty()) return E_UNEXPECTED;
+
+		outputPacket_ = EncodedAudioPacket{ std::move(payload), pendingPacketTimings_.front() };
 		pendingPacketTimings_.pop_front();
-		EncodedAudioPacket packet = {};
-
-		packet.payload = std::move(payload);
-		packet.timestamp = timing.timestamp;
-		packet.duration = FramesToDuration100ns(Settings::kAacSamplesPerAccessUnit);
-		packet.hasTimestamp = timing.hasTimestamp;
-		outputPackets_.push_back(std::move(packet));
-
 		return S_OK;
 	}
 
 	HRESULT AacEncoderTransform::ResetEncoderForNewStream()
 	{
 		encoder_.Reset();
+		HRESULT hr = encoder_.Initialize();
 		ResetStreamState();
-
-		return encoder_.Initialize();
+		return hr;
 	}
 
 	void AacEncoderTransform::ResetStreamState()
 	{
+		trace_.Reset();
 		pcmBuffer_.clear();
-		pcmTimingSegments_.clear();
+		pcmOffset_ = 0;
+		nextPacketOffset_ = 0;
+		packetsSinceObservation_ = 0;
+		primingPackets_ = encoder_.PrimingPackets();
+		clock_ = {};
 		pendingPacketTimings_.clear();
-		outputPackets_.clear();
-
-		framesInCurrentAccessUnit_ = 0;
-		nextDerivedInputTimestamp_ = 0;
-		hasDerivedInputTimestamp_ = false;
+		outputPacket_.reset();
 		isDraining_ = false;
 		encoderDrainComplete_ = false;
 	}

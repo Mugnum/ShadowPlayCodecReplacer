@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "FdkAacEncoder.h"
+#include "PacketClock.h"
+#include "TimingTrace.h"
 
 namespace ShadowPlayAudioBridge
 {
@@ -129,34 +131,7 @@ namespace ShadowPlayAudioBridge
 		struct EncodedAudioPacket
 		{
 			std::vector<std::uint8_t> payload;
-			LONGLONG timestamp = 0;
-			LONGLONG duration = 0;
-			bool hasTimestamp = false;
-		};
-
-		/**
-		 * Describes one contiguous PCM range received from NVIDIA.
-		 *
-		 * The timestamp belongs to frame zero of this range. The transform advances
-		 * consumedFrames only when FDK confirms that it accepted the corresponding
-		 * PCM frames.
-		 */
-		struct PcmTimingSegment
-		{
-			LONGLONG timestamp = 0;
-			std::uint32_t frameCount = 0;
-			std::uint32_t consumedFrames = 0;
-			bool hasTimestamp = false;
-		};
-
-		/**
-		 * Holds the source timestamp for one AAC access unit that has started being
-		 * consumed by FDK but has not yet been returned as an AAC packet.
-		 */
-		struct PendingAacPacketTiming
-		{
-			LONGLONG timestamp = 0;
-			bool hasTimestamp = false;
+			PacketTiming timing;
 		};
 
 		AacEncoderTransform() = default;
@@ -166,10 +141,7 @@ namespace ShadowPlayAudioBridge
 		HRESULT PumpAvailableOutput();
 		HRESULT DrainEncoder();
 		HRESULT ResetEncoderForNewStream();
-		HRESULT ConsumePcmTiming(std::size_t consumedInputBytes);
 		HRESULT QueueEncodedPacket(std::vector<std::uint8_t>&& payload);
-
-		static LONGLONG FramesToDuration100ns(std::uint32_t frameCount);
 
 		void ResetStreamState();
 
@@ -179,17 +151,16 @@ namespace ShadowPlayAudioBridge
 		IMFMediaType* outputType_ = nullptr;
 
 		FdkAacEncoder encoder_;
+		TimingTrace trace_;
 
 		std::vector<std::uint8_t> pcmBuffer_;
-
-		std::deque<PcmTimingSegment> pcmTimingSegments_;
-		std::deque<PendingAacPacketTiming> pendingPacketTimings_;
-		std::deque<EncodedAudioPacket> outputPackets_;
-
-		std::uint32_t framesInCurrentAccessUnit_ = 0;
-
-		LONGLONG nextDerivedInputTimestamp_ = 0;
-		bool hasDerivedInputTimestamp_ = false;
+		std::size_t pcmOffset_ = 0;
+		PacketClock clock_;
+		std::uint32_t nextPacketOffset_ = 0;
+		std::size_t packetsSinceObservation_ = 0;
+		UINT primingPackets_ = 0;
+		std::deque<PacketTiming> pendingPacketTimings_;
+		std::optional<EncodedAudioPacket> outputPacket_;
 
 		bool isDraining_ = false;
 		bool encoderDrainComplete_ = false;

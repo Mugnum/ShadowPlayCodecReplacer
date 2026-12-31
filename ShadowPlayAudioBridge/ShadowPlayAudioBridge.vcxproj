@@ -161,12 +161,15 @@
     <ClCompile Include="src\CodecSettings.cpp" />
     <ClCompile Include="src\FdkAacEncoder.cpp" />
     <ClCompile Include="src\ProxyExports.cpp" />
+    <ClCompile Include="src\TimingTrace.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="include\AacEncoderTransform.h" />
     <ClInclude Include="include\AudioFormat.h" />
     <ClInclude Include="include\CodecSettings.h" />
     <ClInclude Include="include\FdkAacEncoder.h" />
+    <ClInclude Include="include\PacketClock.h" />
+    <ClInclude Include="include\TimingTrace.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

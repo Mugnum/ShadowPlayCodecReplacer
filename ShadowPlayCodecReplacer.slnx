@@ -21,6 +21,11 @@
   <Folder Name="/Scripts/">
     <File Path="scripts/shadowplay-audio-codec-replacer.hw.cpp" />
     <File Path="scripts/Stop-NvContainer.ps1" />
+    <File Path="scripts/Read-Timing.ps1" />
+  </Folder>
+  <Folder Name="/Tests/">
+    <File Path="tests/BridgeTests.cpp" />
+    <File Path="tests/Run.ps1" />
   </Folder>
   <Project Path="ShadowPlayAudioBridge/ShadowPlayAudioBridge.vcxproj" Id="65ab813b-f310-47ad-9208-b786c2421780" />
 </Solution>

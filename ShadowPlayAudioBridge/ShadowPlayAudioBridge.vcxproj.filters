@@ -18,6 +18,9 @@
     <ClCompile Include="src\ProxyExports.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="src\TimingTrace.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="src\AudioFormat.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -39,6 +42,12 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="include\FdkAacEncoder.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="include\PacketClock.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="include\TimingTrace.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="include\AacEncoderTransform.h">

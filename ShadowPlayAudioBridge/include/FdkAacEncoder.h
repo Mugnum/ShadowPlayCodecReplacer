@@ -27,6 +27,7 @@ namespace ShadowPlayAudioBridge
 
 		/** Loads and initializes the AAC-LC encoder. */
 		HRESULT Initialize();
+		UINT PrimingPackets() const noexcept { return primingPackets_; }
 
 		/** Closes the active encoder while retaining the loaded runtime. */
 		void Reset() noexcept;
@@ -46,10 +47,12 @@ namespace ShadowPlayAudioBridge
 
 		HMODULE module_ = nullptr;
 		HANDLE_AACENCODER encoder_ = nullptr;
+		UINT primingPackets_ = 0;
 
 		decltype(&aacEncOpen) open_ = nullptr;
 		decltype(&aacEncoder_SetParam) setParameter_ = nullptr;
 		decltype(&aacEncEncode) encode_ = nullptr;
+		decltype(&aacEncInfo) info_ = nullptr;
 		decltype(&aacEncClose) close_ = nullptr;
 	};
 }

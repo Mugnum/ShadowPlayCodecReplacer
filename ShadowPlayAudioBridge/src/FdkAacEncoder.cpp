@@ -126,6 +126,20 @@ namespace ShadowPlayAudioBridge
 			return E_FAIL;
 		}
 
+		// Raw AAC has no edit list to describe encoder delay. Only trim whole
+		// priming packets when the runtime confirms this is sample-exact.
+		AACENC_InfoStruct info{};
+		if (info_(encoder_, &info) != AACENC_OK ||
+			info.frameLength != Settings::kAacSamplesPerAccessUnit ||
+			info.inputChannels != Settings::kChannels ||
+			info.nDelay % info.frameLength != 0 ||
+			info.maxOutBufBytes > Settings::kEncodedPacketBufferBytes)
+		{
+			Reset();
+			return E_FAIL;
+		}
+		primingPackets_ = info.nDelay / info.frameLength;
+
 		return S_OK;
 	}
 
@@ -137,6 +151,7 @@ namespace ShadowPlayAudioBridge
 		}
 
 		encoder_ = nullptr;
+		primingPackets_ = 0;
 	}
 
 	HRESULT FdkAacEncoder::Encode(const std::uint8_t* input,
@@ -340,10 +355,13 @@ namespace ShadowPlayAudioBridge
 		encode_ = reinterpret_cast<decltype(encode_)>(
 			GetProcAddress(module_, "aacEncEncode"));
 
+		info_ = reinterpret_cast<decltype(info_)>(
+			GetProcAddress(module_, "aacEncInfo"));
+
 		close_ = reinterpret_cast<decltype(close_)>(
 			GetProcAddress(module_, "aacEncClose"));
 
-		if (!open_ || !setParameter_ || !encode_ || !close_)
+		if (!open_ || !setParameter_ || !encode_ || !info_ || !close_)
 		{
 			UnloadRuntime();
 			return false;
@@ -363,6 +381,7 @@ namespace ShadowPlayAudioBridge
 		open_ = nullptr;
 		setParameter_ = nullptr;
 		encode_ = nullptr;
+		info_ = nullptr;
 		close_ = nullptr;
 	}
 }
